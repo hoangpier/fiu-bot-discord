@@ -2,6 +2,7 @@
 import os
 import json
 import asyncio
+import logging
 import threading
 import discord
 import aiohttp
@@ -14,14 +15,22 @@ import time
 from PIL import Image, ImageDraw
 import io
 
+# --- LOGGING SETUP ---
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+logger = logging.getLogger('fiu-bot')
+
 # Try to import psycopg2, fallback to JSONBin if not available
 try:
     import psycopg2
     HAS_PSYCOPG2 = True
-    print("✅ psycopg2 imported successfully")
+    logger.info("psycopg2 imported successfully")
 except ImportError:
     HAS_PSYCOPG2 = False
-    print("⚠️ WARNING: psycopg2 not available, using JSONBin.io storage only")
+    logger.warning("psycopg2 not available, using JSONBin.io storage only")
 
 # --- LOAD ENVIRONMENT VARIABLES ---
 load_dotenv()
@@ -43,7 +52,7 @@ if not CLIENT_SECRET:
 
 # Kiểm tra JSONBin config
 if not JSONBIN_API_KEY or not JSONBIN_BIN_ID:
-    print("⚠️ WARNING: JSONBin.io config not found, will create new bin if needed")
+    logger.warning("JSONBin.io config not found, will create new bin if needed")
 
 # --- RENDER CONFIGURATION ---
 PORT = int(os.getenv('PORT', 5000))
@@ -80,20 +89,20 @@ class JSONBinStorage:
             if response.status_code == 200:
                 result = response.json()
                 self.bin_id = result['metadata']['id']
-                print(f"✅ Created new JSONBin: {self.bin_id}")
-                print(f"🔑 Add this to your .env: JSONBIN_BIN_ID={self.bin_id}")
+                logger.info(f"Created new JSONBin: {self.bin_id}")
+                logger.info(f"Add this to your .env: JSONBIN_BIN_ID={self.bin_id}")
                 return self.bin_id
             else:
-                print(f"❌ Failed to create bin: {response.text}")
+                logger.error(f"Failed to create bin: {response.text}")
                 return None
         except Exception as e:
-            print(f"❌ JSONBin create error: {e}")
+            logger.exception("JSONBin create error")
             return None
     
     def read_data(self):
         """Đọc dữ liệu từ JSONBin"""
         if not self.bin_id:
-            print("⚠️ No bin ID, creating new bin...")
+            logger.warning("No bin ID, creating new bin...")
             self.create_bin()
             return {}
             
@@ -107,20 +116,20 @@ class JSONBinStorage:
                 data = response.json()
                 return data.get('record', {})
             elif response.status_code == 404:
-                print("⚠️ Bin not found, creating new one...")
+                logger.warning("Bin not found, creating new one...")
                 self.create_bin()
                 return {}
             else:
-                print(f"❌ Failed to read from JSONBin: {response.status_code}")
+                logger.error(f"Failed to read from JSONBin: {response.status_code}")
                 return {}
         except Exception as e:
-            print(f"❌ JSONBin read error: {e}")
+            logger.exception("JSONBin read error")
             return {}
     
     def write_data(self, data):
         """Ghi dữ liệu vào JSONBin"""
         if not self.bin_id:
-            print("⚠️ No bin ID, creating new bin...")
+            logger.warning("No bin ID, creating new bin...")
             if not self.create_bin(data):
                 return False
         
@@ -132,13 +141,13 @@ class JSONBinStorage:
             )
             
             if response.status_code == 200:
-                print("✅ Data saved to JSONBin successfully")
+                logger.info("Data saved to JSONBin successfully")
                 return True
             else:
-                print(f"❌ Failed to save to JSONBin: {response.status_code} - {response.text}")
+                logger.error(f"Failed to save to JSONBin: {response.status_code} - {response.text}")
                 return False
         except Exception as e:
-            print(f"❌ JSONBin write error: {e}")
+            logger.exception("JSONBin write error")
             return False
     
     def get_user_token(self, user_id):
@@ -178,9 +187,10 @@ jsonbin_storage = JSONBinStorage()
 def init_database():
     """Khởi tạo database và tạo bảng nếu chưa có"""
     if not DATABASE_URL or not HAS_PSYCOPG2:
-        print("⚠️ WARNING: Không có DATABASE_URL hoặc psycopg2, sử dụng JSONBin.io")
+        logger.warning("Không có DATABASE_URL hoặc psycopg2, sử dụng JSONBin.io")
         return False
     
+    conn = None
     try:
         conn = psycopg2.connect(DATABASE_URL, sslmode='require')
         cursor = conn.cursor()
@@ -198,14 +208,15 @@ def init_database():
         
         conn.commit()
         cursor.close()
-        conn.close()
-        print("✅ Database initialized successfully")
+        logger.info("Database initialized successfully")
         return True
         
     except Exception as e:
-        print(f"❌ Database connection failed: {e}")
-        print("🔄 Falling back to JSONBin.io storage")
+        logger.exception("Database connection failed, falling back to JSONBin.io storage")
         return False
+    finally:
+        if conn:
+            conn.close()
 
 # --- DATABASE FUNCTIONS ---
 def get_db_connection():
@@ -214,53 +225,53 @@ def get_db_connection():
         try:
             return psycopg2.connect(DATABASE_URL, sslmode='require')
         except Exception as e:
-            print(f"Database connection error: {e}")
+            logger.exception("Database connection error")
             return None
     return None
 
 def get_user_access_token_db(user_id: str):
     """Lấy access token từ database"""
     conn = get_db_connection()
-    if conn:
-        try:
-            cursor = conn.cursor()
-            cursor.execute("SELECT access_token FROM user_tokens WHERE user_id = %s", (user_id,))
-            result = cursor.fetchone()
-            cursor.close()
-            conn.close()
-            return result[0] if result else None
-        except Exception as e:
-            print(f"Database error: {e}")
-            if conn:
-                conn.close()
-    return None
+    if not conn:
+        return None
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT access_token FROM user_tokens WHERE user_id = %s", (user_id,))
+        result = cursor.fetchone()
+        cursor.close()
+        return result[0] if result else None
+    except Exception as e:
+        logger.exception(f"Database error reading token for user {user_id}")
+        return None
+    finally:
+        conn.close()
 
 def save_user_token_db(user_id: str, access_token: str, username: str = None, avatar_hash: str = None):
     """Lưu access token vào database"""
     conn = get_db_connection()
-    if conn:
-        try:
-            cursor = conn.cursor()
-            cursor.execute('''
-                INSERT INTO user_tokens (user_id, access_token, username, avatar_hash) 
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (user_id) 
-                DO UPDATE SET 
-                    access_token = EXCLUDED.access_token,
-                    username = EXCLUDED.username,
-                    avatar_hash = EXCLUDED.avatar_hash,
-                    updated_at = CURRENT_TIMESTAMP
-            ''', (user_id, access_token, username, avatar_hash))
-            conn.commit()
-            cursor.close()
-            conn.close()
-            print(f"✅ Saved token for user {user_id} to database")
-            return True
-        except Exception as e:
-            print(f"Database error: {e}")
-            if conn:
-                conn.close()
-    return False
+    if not conn:
+        return False
+    try:
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT INTO user_tokens (user_id, access_token, username, avatar_hash) 
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (user_id) 
+            DO UPDATE SET 
+                access_token = EXCLUDED.access_token,
+                username = EXCLUDED.username,
+                avatar_hash = EXCLUDED.avatar_hash,
+                updated_at = CURRENT_TIMESTAMP
+        ''', (user_id, access_token, username, avatar_hash))
+        conn.commit()
+        cursor.close()
+        logger.info(f"Saved token for user {user_id} to database")
+        return True
+    except Exception as e:
+        logger.exception(f"Database error saving token for user {user_id}")
+        return False
+    finally:
+        conn.close()
 
 # --- FALLBACK JSON FUNCTIONS (kept for compatibility) ---
 def get_user_access_token_json(user_id: str):
@@ -293,10 +304,10 @@ def save_user_token_json(user_id: str, access_token: str, username: str = None, 
         
         with open('tokens.json', 'w') as f:
             json.dump(tokens, f, indent=4)
-        print(f"✅ Saved token for user {user_id} to JSON file")
+        logger.info(f"Saved token for user {user_id} to JSON file")
         return True
     except Exception as e:
-        print(f"JSON file error: {e}")
+        logger.exception(f"JSON file error saving token for user {user_id}")
         return False
 
 # --- UNIFIED TOKEN FUNCTIONS ---
@@ -336,20 +347,20 @@ def save_user_token(user_id: str, access_token: str, username: str = None, avata
 def delete_user_from_db(user_id: str):
     """Xóa user khỏi database"""
     conn = get_db_connection()
-    if conn:
-        try:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM user_tokens WHERE user_id = %s", (user_id,))
-            conn.commit()
-            cursor.close()
-            conn.close()
-            print(f"✅ Deleted user {user_id} from database")
-            return True
-        except Exception as e:
-            print(f"Database delete error: {e}")
-            if conn:
-                conn.close()
-    return False
+    if not conn:
+        return False
+    try:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM user_tokens WHERE user_id = %s", (user_id,))
+        conn.commit()
+        cursor.close()
+        logger.info(f"Deleted user {user_id} from database")
+        return True
+    except Exception as e:
+        logger.exception(f"Database delete error for user {user_id}")
+        return False
+    finally:
+        conn.close()
 
 def delete_user_from_json(user_id: str):
     """Xóa user khỏi file JSON"""
@@ -361,12 +372,12 @@ def delete_user_from_json(user_id: str):
             del tokens[user_id]
             with open('tokens.json', 'w') as f:
                 json.dump(tokens, f, indent=4)
-            print(f"✅ Deleted user {user_id} from JSON file")
+            logger.info(f"Deleted user {user_id} from JSON file")
         return True
     except (FileNotFoundError, json.JSONDecodeError):
         return True # File không tồn tại coi như đã xóa
     except Exception as e:
-        print(f"JSON file delete error: {e}")
+        logger.exception(f"JSON file delete error for user {user_id}")
         return False
         
 # --- DISCORD BOT SETUP ---
@@ -512,7 +523,7 @@ class RosterPages(discord.ui.View):
                     avatar_img = Image.open(io.BytesIO(response.content)).convert("RGBA")
                     canvas.paste(avatar_img, (current_x, padding))
                 except Exception as e:
-                    print(f"Could not load avatar for {agent['id']}: {e}")
+                    logger.warning(f"Could not load avatar for {agent['id']}: {e}")
             current_x += avatar_size + padding
         
         buffer = io.BytesIO()
@@ -789,10 +800,10 @@ class NamesModal(discord.ui.Modal):
                     total_success += 1
                 except discord.Forbidden:
                     total_fail += 1
-                    print(f"Lỗi quyền: Không thể tạo kênh '{name}' trong server {guild.name}")
+                    logger.warning(f"Permission denied: Cannot create channel '{name}' in server {guild.name}")
                 except Exception as e:
                     total_fail += 1
-                    print(f"Lỗi không xác định khi tạo kênh '{name}': {e}")
+                    logger.exception(f"Failed to create channel '{name}' in server {guild.name}")
         
         await interaction.followup.send(f"**Báo cáo hoàn tất:**\n✅ Đã tạo thành công: **{total_success}** kênh.\n❌ Thất bại: **{total_fail}** kênh.")
 
@@ -931,7 +942,8 @@ class GetChannelIdView(discord.ui.View):
         select = discord.ui.Select(placeholder=placeholder, options=options, min_values=1, max_values=len(options))
         
         async def callback(interaction: discord.Interaction):
-            if interaction.user.id != self.author.id: return
+            if interaction.user.id != self.author.id:
+                return await interaction.response.send_message("Bạn không có quyền tương tác.", ephemeral=True)
 
             # Cập nhật tập hợp các ID đã chọn
             ids_in_this_menu = {int(opt.value) for opt in select.options}
@@ -946,7 +958,8 @@ class GetChannelIdView(discord.ui.View):
 
     @discord.ui.button(label="Bước 2: Nhập Tên Kênh & Lấy ID", style=discord.ButtonStyle.primary, emoji="🔎")
     async def open_name_modal(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.author.id: return
+        if interaction.user.id != self.author.id:
+            return await interaction.response.send_message("Bạn không có quyền tương tác.", ephemeral=True)
         if not self.selected_guild_ids:
             return await interaction.response.send_message("Lỗi: Vui lòng chọn ít nhất một Server từ menu.", ephemeral=True)
         
@@ -960,22 +973,25 @@ class GetChannelIdView(discord.ui.View):
 # --- DISCORD BOT EVENTS ---
 @bot.event
 async def on_ready():
-    print(f'✅ Bot đăng nhập thành công: {bot.user.name}')
-    print(f'🔗 Web server: {RENDER_URL}')
-    print(f'🔑 Redirect URI: {REDIRECT_URI}')
+    logger.info(f'Bot logged in as: {bot.user.name}')
+    logger.info(f'Web server: {RENDER_URL}')
+    logger.info(f'Redirect URI: {REDIRECT_URI}')
     
-    # Check storage status
-    db_status = "Connected" if get_db_connection() else "Unavailable"
+    # Check storage status (close connection after checking)
+    db_conn = get_db_connection()
+    db_status = "Connected" if db_conn else "Unavailable"
+    if db_conn:
+        db_conn.close()
     jsonbin_status = "Connected" if JSONBIN_API_KEY else "Not configured"
-    print(f'💾 Database: {db_status}')
-    print(f'🌐 JSONBin.io: {jsonbin_status}')
+    logger.info(f'Database: {db_status}')
+    logger.info(f'JSONBin.io: {jsonbin_status}')
     
     try:
         synced = await bot.tree.sync()
-        print(f"✅ Đã đồng bộ {len(synced)} lệnh slash.")
+        logger.info(f"Synced {len(synced)} slash commands.")
     except Exception as e:
-        print(f"❌ Không thể đồng bộ lệnh slash: {e}")
-    print('------')
+        logger.exception("Failed to sync slash commands")
+    logger.info('------')
 
 # --- DISCORD BOT COMMANDS ---
 @bot.command(name='ping', help='Kiểm tra độ trễ kết nối của bot.')
@@ -1070,21 +1086,21 @@ async def add_me(ctx):
         try:
             member = guild.get_member(user_id)
             if member:
-                print(f"👍 {ctx.author.name} đã có trong server {guild.name}")
+                logger.info(f"{ctx.author.name} already in server {guild.name}")
                 success_count += 1
                 continue
             
             success, message = await add_member_to_guild(guild.id, user_id, access_token)
             
             if success:
-                print(f"👍 Thêm thành công {ctx.author.name} vào server {guild.name}: {message}")
+                logger.info(f"Added {ctx.author.name} to server {guild.name}: {message}")
                 success_count += 1
             else:
-                print(f"👎 Lỗi khi thêm vào {guild.name}: {message}")
+                logger.warning(f"Failed to add to {guild.name}: {message}")
                 fail_count += 1
                 
         except Exception as e:
-            print(f"👎 Lỗi không xác định khi thêm vào {guild.name}: {e}")
+            logger.exception(f"Unexpected error adding to {guild.name}")
             fail_count += 1
     
     embed = discord.Embed(title="📊 Kết quả", color=0x00ff00)
@@ -1159,21 +1175,21 @@ async def force_add(ctx, user_to_add: discord.User):
         try:
             member = guild.get_member(user_id)
             if member:
-                print(f"👍 {user_to_add.name} đã có trong server {guild.name}")
+                logger.info(f"{user_to_add.name} already in server {guild.name}")
                 success_count += 1
                 continue
             
             success, message = await add_member_to_guild(guild.id, user_id, access_token)
             
             if success:
-                print(f"👍 Thêm thành công {user_to_add.name} vào server {guild.name}: {message}")
+                logger.info(f"Added {user_to_add.name} to server {guild.name}: {message}")
                 success_count += 1
             else:
-                print(f"👎 Lỗi khi thêm vào {guild.name}: {message}")
+                logger.warning(f"Failed to add to {guild.name}: {message}")
                 fail_count += 1
                 
         except Exception as e:
-            print(f"👎 Lỗi không xác định khi thêm vào {guild.name}: {e}")
+            logger.exception(f"Unexpected error adding to {guild.name}")
             fail_count += 1
     
     embed = discord.Embed(title=f"📊 Kết quả thêm {user_to_add.name}", color=0x00ff00)
@@ -1188,8 +1204,29 @@ async def force_add_error(ctx, error):
     elif isinstance(error, commands.UserNotFound):
         await ctx.send(f"❌ Lỗi: Không tìm thấy người dùng được chỉ định.")
     else:
-        print(f"Lỗi khi thực thi lệnh force_add: {error}")
+        logger.exception(f"Unhandled error in force_add command", exc_info=error)
         await ctx.send(f"Đã có lỗi xảy ra khi thực thi lệnh. Vui lòng kiểm tra console.")
+
+@bot.event
+async def on_command_error(ctx, error):
+    """Global error handler for all bot commands."""
+    # Skip if the command has its own error handler
+    if hasattr(ctx.command, 'on_error'):
+        return
+
+    if isinstance(error, commands.NotOwner):
+        await ctx.send("🚫 Lỗi: Bạn không có quyền sử dụng lệnh này!")
+    elif isinstance(error, commands.UserNotFound):
+        await ctx.send("❌ Lỗi: Không tìm thấy người dùng được chỉ định.")
+    elif isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send(f"❌ Lỗi: Thiếu tham số `{error.param.name}`. Vui lòng kiểm tra lại lệnh.")
+    elif isinstance(error, commands.BadArgument):
+        await ctx.send(f"❌ Lỗi: Tham số không hợp lệ. {error}")
+    elif isinstance(error, commands.CommandNotFound):
+        pass
+    else:
+        logger.exception(f"Unhandled error in command '{ctx.command}'", exc_info=error)
+        await ctx.send("❌ Đã có lỗi không xác định xảy ra. Vui lòng thử lại sau.")
         
 @bot.command(name='invite', help='(Chủ bot) Mở giao diện để chọn server mời người dùng vào.')
 @commands.is_owner()
@@ -1290,10 +1327,12 @@ async def storage_info(ctx):
             cursor.execute("SELECT COUNT(*) FROM user_tokens")
             db_count = cursor.fetchone()[0]
             cursor.close()
-            db_connection.close()
             db_info = f"✅ Connected ({db_count} tokens)"
-        except:
+        except Exception as e:
+            logger.exception("storage_info: DB query failed")
             db_info = "❌ Connection Error"
+        finally:
+            db_connection.close()
     else:
         db_info = "❌ Not Available"
     
@@ -1303,7 +1342,8 @@ async def storage_info(ctx):
             data = jsonbin_storage.read_data()
             jsonbin_count = len(data) if isinstance(data, dict) else 0
             jsonbin_info = f"✅ Connected ({jsonbin_count} tokens)"
-        except:
+        except Exception as e:
+            logger.exception("storage_info: JSONBin query failed")
             jsonbin_info = "❌ Connection Error"
     else:
         jsonbin_info = "❌ Not Configured"
@@ -1365,10 +1405,12 @@ async def migrate_tokens(ctx, source: str = None, target: str = None):
                         'updated_at': str(time.time())
                     }
                 cursor.close()
-                conn.close()
             except Exception as e:
+                logger.exception("migrate_tokens: DB read error")
                 await ctx.send(f"❌ Database read error: {e}")
                 return
+            finally:
+                conn.close()
     elif source == "jsonbin":
         try:
             source_data = jsonbin_storage.read_data()
@@ -1445,8 +1487,8 @@ async def roster(ctx):
         await pagination_view.send_initial_message()
 
     except Exception as e:
+        logger.exception("Roster command error")
         await ctx.send(f"An unexpected error occurred: {e}")
-        print(f"Roster command error: {e}")
 
 @bot.command(name='remove', help='(Owner only) Removes an agent from all storage systems.')
 @commands.is_owner()
@@ -1534,8 +1576,11 @@ def index():
         f'&redirect_uri={REDIRECT_URI}&response_type=code&scope=identify%20guilds.join'
     )
     
-    # Storage status for display
-    db_status = "🟢 Connected" if get_db_connection() else "🔴 Unavailable"
+    # Storage status for display (close connection after checking)
+    db_conn = get_db_connection()
+    db_status = "🟢 Connected" if db_conn else "🔴 Unavailable"
+    if db_conn:
+        db_conn.close()
     jsonbin_status = "🟢 Configured" if JSONBIN_API_KEY else "🔴 Not configured"
     
     return f'''
@@ -2048,7 +2093,10 @@ def callback():
         return f"❌ Lỗi khi lấy token: {token_response.text}", 500
     
     token_data = token_response.json()
-    access_token = token_data['access_token']
+    access_token = token_data.get('access_token')
+    if not access_token:
+        logger.error(f"OAuth token response missing access_token: {token_data}")
+        return "❌ Lỗi: Discord không trả về access token. Vui lòng thử lại.", 500
 
     user_info_url = 'https://discord.com/api/v10/users/@me'
     
@@ -2061,19 +2109,25 @@ def callback():
     user_response = requests.get(user_info_url, headers=headers_user)
     
     if user_response.status_code != 200:
+        logger.error(f"Failed to fetch user info: {user_response.status_code} - {user_response.text}")
         return "❌ Lỗi: Không thể lấy thông tin người dùng.", 500
 
     user_data = user_response.json()
-    user_id = user_data['id']
-    username = user_data['username']
+    user_id = user_data.get('id')
+    username = user_data.get('username')
+    if not user_id or not username:
+        logger.error(f"User info response missing required fields: {user_data}")
+        return "❌ Lỗi: Dữ liệu người dùng không hợp lệ.", 500
     avatar_hash = user_data.get('avatar')
     
     # Lưu token vào các storage systems
     success = save_user_token(user_id, access_token, username, avatar_hash)
     
-    # Determine storage info
+    # Determine storage info (close connection after checking)
     storage_methods = []
-    if get_db_connection():
+    _db_conn = get_db_connection()
+    if _db_conn:
+        _db_conn.close()
         storage_methods.append("Evidence Vault (PostgreSQL)")
     if JSONBIN_API_KEY:
         storage_methods.append("Shadow Network (JSONBin.io)")
@@ -2487,7 +2541,8 @@ def health():
         try:
             test_data = jsonbin_storage.read_data()
             jsonbin_status = True
-        except:
+        except Exception as e:
+            logger.warning(f"Health check: JSONBin connection failed: {e}")
             jsonbin_status = False
     
     return {
@@ -2510,41 +2565,41 @@ def run_flask():
 
 # --- MAIN EXECUTION ---
 if __name__ == '__main__':
-    print("🚀 Đang khởi động Discord Bot + Web Server...")
-    print(f"🔧 PORT: {PORT}")
-    print(f"🔧 Render URL: {RENDER_URL}")
+    logger.info("Starting Discord Bot + Web Server...")
+    logger.info(f"PORT: {PORT}")
+    logger.info(f"Render URL: {RENDER_URL}")
     
     # Initialize database
     database_initialized = init_database()
     
     # Test JSONBin connection
     if JSONBIN_API_KEY:
-        print("🌐 Testing JSONBin.io connection...")
+        logger.info("Testing JSONBin.io connection...")
         try:
             test_data = jsonbin_storage.read_data()
-            print(f"✅ JSONBin.io connected successfully")
+            logger.info("JSONBin.io connected successfully")
             if isinstance(test_data, dict) and len(test_data) > 0:
-                print(f"📊 Found {len(test_data)} existing tokens in JSONBin")
+                logger.info(f"Found {len(test_data)} existing tokens in JSONBin")
         except Exception as e:
-            print(f"⚠️ JSONBin.io connection issue: {e}")
+            logger.exception("JSONBin.io connection issue")
     else:
-        print("⚠️ JSONBin.io not configured")
+        logger.warning("JSONBin.io not configured")
     
     try:
         # Start Flask server in separate thread
         flask_thread = threading.Thread(target=run_flask, daemon=True)
         flask_thread.start()
-        print(f"🌐 Web server started on port {PORT}")
+        logger.info(f"Web server started on port {PORT}")
         
         # Wait for Flask to start
         time.sleep(2)
         
         # Start Discord bot in main thread
-        print("🤖 Starting Discord bot...")
+        logger.info("Starting Discord bot...")
         bot.run(DISCORD_TOKEN)
         
     except Exception as e:
-        print(f"❌ Startup error: {e}")
-        print("🔄 Keeping web server alive...")
+        logger.exception("Startup error")
+        logger.info("Keeping web server alive...")
         while True:
             time.sleep(60)
