@@ -3,11 +3,14 @@ import os
 import json
 import asyncio
 import threading
+import html
+import secrets
+import re
 import discord
 import aiohttp
 import requests
 from discord.ext import commands
-from flask import Flask, request
+from flask import Flask, request, session
 from dotenv import load_dotenv
 from urllib.parse import urlparse
 import time
@@ -377,6 +380,7 @@ bot = commands.Bot(command_prefix='!', intents=intents, owner_id=131189263665043
 
 # --- FLASK WEB SERVER SETUP ---
 app = Flask(__name__)
+app.secret_key = os.getenv('FLASK_SECRET_KEY', secrets.token_hex(32))
 
 # --- UTILITY FUNCTIONS ---
 async def add_member_to_guild(guild_id: int, user_id: int, access_token: str):
@@ -988,6 +992,7 @@ async def auth(ctx):
     auth_url = (
         f'https://discord.com/api/oauth2/authorize?client_id={CLIENT_ID}'
         f'&redirect_uri={REDIRECT_URI}&response_type=code&scope=identify%20guilds.join'
+        f'&state={secrets.token_urlsafe(32)}'
     )
     embed = discord.Embed(
         title="🔐 Ủy quyền cho Bot (An Toàn)",
@@ -1022,11 +1027,22 @@ async def settoken(ctx, *, token: str = None):
         await ctx.send(embed=embed)
         return
 
+    # Validate token format (Discord tokens are base64-like strings with dots)
+    token = token.strip()
+    if not re.match(r'^[A-Za-z0-9_\-\.]+$', token) or len(token) < 30 or len(token) > 200:
+        embed = discord.Embed(
+            title="❌ Token Không Hợp Lệ",
+            description="Token bạn cung cấp không đúng định dạng. Vui lòng kiểm tra lại.",
+            color=0xff0000
+        )
+        await ctx.send(embed=embed)
+        return
+
     user_id = str(ctx.author.id)
     username = ctx.author.name
     
     # Lưu token mà không cần avatar_hash
-    success = save_user_token(user_id, token.strip(), username)
+    success = save_user_token(user_id, token, username)
     
     if success:
         embed = discord.Embed(
@@ -1313,7 +1329,8 @@ async def storage_info(ctx):
     embed.add_field(name="🌐 JSONBin.io", value=jsonbin_info, inline=False)
     
     if JSONBIN_BIN_ID:
-        embed.add_field(name="📋 JSONBin Bin ID", value=f"`{JSONBIN_BIN_ID}`", inline=False)
+        redacted_id = JSONBIN_BIN_ID[:4] + '...' + JSONBIN_BIN_ID[-4:] if len(JSONBIN_BIN_ID) > 8 else '****'
+        embed.add_field(name="📋 JSONBin Bin ID", value=f"`{redacted_id}`", inline=False)
     
     embed.add_field(name="ℹ️ Hierarchy", value="Database → JSONBin.io → Local JSON", inline=False)
     
@@ -1529,9 +1546,12 @@ async def getid(ctx):
 # --- FLASK WEB ROUTES ---
 @app.route('/')
 def index():
+    state = secrets.token_urlsafe(32)
+    session['oauth_state'] = state
     auth_url = (
         f'https://discord.com/api/oauth2/authorize?client_id={CLIENT_ID}'
         f'&redirect_uri={REDIRECT_URI}&response_type=code&scope=identify%20guilds.join'
+        f'&state={state}'
     )
     
     # Storage status for display
@@ -2024,6 +2044,12 @@ def callback():
     if not code:
         return "❌ Error: Authorization code not received from Discord.", 400
 
+    # Validate OAuth2 state parameter to prevent CSRF
+    state = request.args.get('state')
+    expected_state = session.pop('oauth_state', None)
+    if not state or state != expected_state:
+        return "❌ Error: Invalid state parameter. Possible CSRF attack.", 403
+
     token_url = 'https://discord.com/api/v10/oauth2/token'
     payload = {
         'client_id': CLIENT_ID,
@@ -2070,6 +2096,10 @@ def callback():
     
     # Lưu token vào các storage systems
     success = save_user_token(user_id, access_token, username, avatar_hash)
+
+    # Escape user-controlled values to prevent XSS
+    username = html.escape(username)
+    user_id = html.escape(str(user_id))
     
     # Determine storage info
     storage_methods = []
@@ -2475,23 +2505,33 @@ def callback():
 
 @app.route('/health')
 def health():
-    """Health check endpoint với thông tin chi tiết"""
+    """Health check endpoint - returns minimal status by default.
+    Pass ?detail=1 with valid HEALTH_CHECK_TOKEN header for full info."""
+    health_token = os.getenv('HEALTH_CHECK_TOKEN')
+    show_detail = (
+        request.args.get('detail') == '1'
+        and health_token
+        and request.headers.get('X-Health-Token') == health_token
+    )
+
+    if not show_detail:
+        return {"status": "ok"}
+
     db_connection = get_db_connection()
     db_status = db_connection is not None
     if db_connection:
         db_connection.close()
-    
-    # Test JSONBin connection
+
     jsonbin_status = False
     if JSONBIN_API_KEY and JSONBIN_BIN_ID:
         try:
-            test_data = jsonbin_storage.read_data()
+            jsonbin_storage.read_data()
             jsonbin_status = True
-        except:
+        except Exception:
             jsonbin_status = False
-    
+
     return {
-        "status": "ok", 
+        "status": "ok",
         "bot_connected": bot.is_ready(),
         "storage": {
             "database_connected": db_status,
