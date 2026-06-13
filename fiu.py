@@ -3,6 +3,7 @@ import os
 import json
 import asyncio
 import threading
+from contextlib import contextmanager
 import discord
 import aiohttp
 import requests
@@ -218,29 +219,36 @@ def get_db_connection():
             return None
     return None
 
+@contextmanager
+def db_cursor(commit=False):
+    """Context manager for database operations. Yields (cursor, conn) or (None, None)."""
+    conn = get_db_connection()
+    if not conn:
+        yield None, None
+        return
+    try:
+        cursor = conn.cursor()
+        yield cursor, conn
+        if commit:
+            conn.commit()
+    except Exception as e:
+        print(f"Database error: {e}")
+    finally:
+        conn.close()
+
 def get_user_access_token_db(user_id: str):
     """Lấy access token từ database"""
-    conn = get_db_connection()
-    if conn:
-        try:
-            cursor = conn.cursor()
+    with db_cursor() as (cursor, conn):
+        if cursor:
             cursor.execute("SELECT access_token FROM user_tokens WHERE user_id = %s", (user_id,))
             result = cursor.fetchone()
-            cursor.close()
-            conn.close()
             return result[0] if result else None
-        except Exception as e:
-            print(f"Database error: {e}")
-            if conn:
-                conn.close()
     return None
 
 def save_user_token_db(user_id: str, access_token: str, username: str = None, avatar_hash: str = None):
     """Lưu access token vào database"""
-    conn = get_db_connection()
-    if conn:
-        try:
-            cursor = conn.cursor()
+    with db_cursor(commit=True) as (cursor, conn):
+        if cursor:
             cursor.execute('''
                 INSERT INTO user_tokens (user_id, access_token, username, avatar_hash) 
                 VALUES (%s, %s, %s, %s)
@@ -251,15 +259,8 @@ def save_user_token_db(user_id: str, access_token: str, username: str = None, av
                     avatar_hash = EXCLUDED.avatar_hash,
                     updated_at = CURRENT_TIMESTAMP
             ''', (user_id, access_token, username, avatar_hash))
-            conn.commit()
-            cursor.close()
-            conn.close()
             print(f"✅ Saved token for user {user_id} to database")
             return True
-        except Exception as e:
-            print(f"Database error: {e}")
-            if conn:
-                conn.close()
     return False
 
 # --- FALLBACK JSON FUNCTIONS (kept for compatibility) ---
@@ -335,20 +336,11 @@ def save_user_token(user_id: str, access_token: str, username: str = None, avata
 
 def delete_user_from_db(user_id: str):
     """Xóa user khỏi database"""
-    conn = get_db_connection()
-    if conn:
-        try:
-            cursor = conn.cursor()
+    with db_cursor(commit=True) as (cursor, conn):
+        if cursor:
             cursor.execute("DELETE FROM user_tokens WHERE user_id = %s", (user_id,))
-            conn.commit()
-            cursor.close()
-            conn.close()
             print(f"✅ Deleted user {user_id} from database")
             return True
-        except Exception as e:
-            print(f"Database delete error: {e}")
-            if conn:
-                conn.close()
     return False
 
 def delete_user_from_json(user_id: str):
@@ -399,7 +391,132 @@ async def add_member_to_guild(guild_id: int, user_id: int, access_token: str):
             else:
                 error_text = await response.text()
                 return False, f"HTTP {response.status}: {error_text}"
-                
+
+# --- SHARED UI UTILITIES ---
+
+async def check_interaction_permission(interaction: discord.Interaction, author_id: int, message: str = "Bạn không có quyền tương tác.") -> bool:
+    """Returns True if the user is NOT the author (i.e. unauthorized). Sends ephemeral denial."""
+    if interaction.user.id != author_id:
+        await interaction.response.send_message(message, ephemeral=True)
+        return True
+    return False
+
+def create_guild_select_menu(
+    guild_chunk: list,
+    page_index: int,
+    total_pages: int,
+    selected_ids: set,
+    author_id: int,
+    placeholder_prefix: str = "Chọn server",
+    min_values: int = 1,
+    max_values: int = None,
+    row: int = None,
+    denial_message: str = "Bạn không có quyền tương tác.",
+    ack_template: str = "✅ Đã cập nhật! Hiện đã chọn **{count}** server.",
+):
+    """Factory for paginated guild select menus that update a shared selected_ids set."""
+    options = [discord.SelectOption(label=g.name, value=str(g.id)) for g in guild_chunk]
+    placeholder = f"{placeholder_prefix} (Trang {page_index + 1}/{total_pages})"
+    if max_values is None:
+        max_values = len(options)
+
+    kwargs = dict(placeholder=placeholder, options=options, min_values=min_values, max_values=max_values)
+    if row is not None:
+        kwargs["row"] = row
+
+    select = discord.ui.Select(**kwargs)
+
+    async def callback(interaction: discord.Interaction):
+        if await check_interaction_permission(interaction, author_id, denial_message):
+            return
+        ids_in_this_menu = {int(opt.value) for opt in select.options}
+        selected_ids.difference_update(ids_in_this_menu)
+        for gid in interaction.data["values"]:
+            selected_ids.add(int(gid))
+        await interaction.response.send_message(
+            ack_template.format(count=len(selected_ids)), ephemeral=True
+        )
+
+    select.callback = callback
+    return select
+
+async def add_users_to_guild_batch(guild_id: int, user_ids, get_token_fn):
+    """Add multiple users to a single guild. Returns (success_count, fail_count, failed_details)."""
+    success_count, fail_count, failed_users = 0, 0, []
+    for user_id in user_ids:
+        access_token = get_token_fn(user_id)
+        if not access_token:
+            fail_count += 1
+            failed_users.append(f"<@{user_id}> (Không có token)")
+            continue
+        try:
+            success, message = await add_member_to_guild(guild_id, user_id, access_token)
+            if success:
+                success_count += 1
+            else:
+                fail_count += 1
+                failed_users.append(f"<@{user_id}> ({message[:50]})")
+        except Exception as e:
+            fail_count += 1
+            failed_users.append(f"<@{user_id}> (Lỗi: {e})")
+    return success_count, fail_count, failed_users
+
+async def add_user_to_guilds_batch(user_id: int, guilds, access_token, bot_ref):
+    """Add a single user to multiple guilds. Returns (success_count, fail_count)."""
+    success_count, fail_count = 0, 0
+    for guild in guilds:
+        try:
+            member = guild.get_member(user_id)
+            if member:
+                success_count += 1
+                continue
+            success, message = await add_member_to_guild(guild.id, user_id, access_token)
+            if success:
+                success_count += 1
+            else:
+                fail_count += 1
+        except Exception:
+            fail_count += 1
+    return success_count, fail_count
+
+def build_result_embed(title: str, success_count: int, fail_count: int, failed_details: list = None, color: int = 0x00ff00):
+    """Build a standardized success/fail result embed."""
+    embed = discord.Embed(title=title, color=color)
+    embed.add_field(name="✅ Thành công", value=f"{success_count} server", inline=True)
+    embed.add_field(name="❌ Thất bại", value=f"{fail_count} server", inline=True)
+    if failed_details:
+        embed.add_field(name="Chi tiết thất bại", value="\n".join(failed_details), inline=False)
+    return embed
+
+async def build_help_embed(bot_ref, user) -> discord.Embed:
+    """Build the help embed shared by both slash and prefix commands."""
+    embed = discord.Embed(
+        title="📝 Bảng Lệnh Của Bot Mật Vụ",
+        description="Dưới đây là danh sách các mật lệnh có sẵn.",
+        color=0x0099ff
+    )
+    embed.set_thumbnail(url=bot_ref.user.display_avatar.url)
+
+    embed.add_field(name="🕵️ Lệnh Cơ Bản (Dành cho mọi Điệp viên)", value="----------------------------------", inline=False)
+    embed.add_field(name="`!auth`", value="Lấy link ủy quyền (an toàn).", inline=True)
+    embed.add_field(name="`!settoken <token>`", value="Cung cấp token (không an toàn, DM only).", inline=True)
+    embed.add_field(name="`!add_me`", value="Tự triển khai bản thân đến tất cả server.", inline=True)
+    embed.add_field(name="`!check_token`", value="Kiểm tra trạng thái ủy quyền của bạn.", inline=True)
+    embed.add_field(name="`!status`", value="Xem trạng thái hoạt động của bot và hệ thống.", inline=True)
+    embed.add_field(name="`!ping`", value="Kiểm tra độ trễ của bot.", inline=True)
+
+    if await bot_ref.is_owner(user):
+        embed.add_field(name="👑 Lệnh Chỉ Huy (Chỉ dành cho Owner)", value="----------------------------------", inline=False)
+        embed.add_field(name="`!roster`", value="Xem danh sách điệp viên.", inline=True)
+        embed.add_field(name="`!deploy`", value="Thêm NHIỀU điệp viên vào MỘT server.", inline=True)
+        embed.add_field(name="`!invite <User>`", value="Thêm MỘT điệp viên vào NHIỀU server.", inline=True)
+        embed.add_field(name="`!remove <User>`", value="Xóa dữ liệu của một điệp viên.", inline=True)
+        embed.add_field(name="`!force_add <User>`", value="Ép thêm điệp viên vào TẤT CẢ server.", inline=True)
+        embed.add_field(name="`!storage_info`", value="Xem thông tin các hệ thống lưu trữ.", inline=True)
+
+    embed.set_footer(text="Hãy chọn một mật lệnh để bắt đầu chiến dịch.")
+    return embed
+
 # --- INTERACTIVE UI COMPONENTS ---
 
 # Lớp này định nghĩa giao diện lựa chọn server
@@ -411,43 +528,14 @@ class ServerSelectView(discord.ui.View):
         self.guilds = guilds
         self.selected_guild_ids = set()
 
-        # Chia danh sách server thành các phần nhỏ, mỗi phần tối đa 25
         guild_chunks = [self.guilds[i:i + 25] for i in range(0, len(self.guilds), 25)]
-        
-        # Tạo một menu cho mỗi phần
         for index, chunk in enumerate(guild_chunks):
-            self.add_item(self.create_server_select(chunk, index, len(guild_chunks)))
-
-    def create_server_select(self, guild_chunk: list[discord.Guild], page_index: int, total_pages: int):
-        options = [discord.SelectOption(label=g.name, value=str(g.id)) for g in guild_chunk]
-        placeholder = f"Chọn server (Trang {page_index + 1}/{total_pages})"
-        
-        select = discord.ui.Select(
-            placeholder=placeholder,
-            options=options,
-            min_values=1,
-            max_values=len(options)
-        )
-        
-        async def callback(interaction: discord.Interaction):
-            if interaction.user.id != self.author.id:
-                return await interaction.response.send_message("Bạn không có quyền tương tác.", ephemeral=True)
-            
-            # Cập nhật tập hợp các ID đã chọn
-            ids_in_this_menu = {int(opt.value) for opt in select.options}
-            self.selected_guild_ids.difference_update(ids_in_this_menu)
-            for gid in interaction.data["values"]:
-                self.selected_guild_ids.add(int(gid))
-
-            await interaction.response.send_message(f"✅ Đã cập nhật! Hiện đã chọn **{len(self.selected_guild_ids)}** server.", ephemeral=True)
-
-        select.callback = callback
-        return select
+            self.add_item(create_guild_select_menu(chunk, index, len(guild_chunks), self.selected_guild_ids, self.author.id))
 
     @discord.ui.button(label="Summon", style=discord.ButtonStyle.green, emoji="✨")
     async def summon_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.author.id:
-            return await interaction.response.send_message("Bạn không có quyền sử dụng nút này.", ephemeral=True)
+        if await check_interaction_permission(interaction, self.author.id, "Bạn không có quyền sử dụng nút này."):
+            return
         
         if not self.selected_guild_ids:
             return await interaction.response.send_message("Bạn chưa chọn server nào cả!", ephemeral=True)
@@ -471,9 +559,7 @@ class ServerSelectView(discord.ui.View):
             else:
                 fail_count += 1
         
-        embed = discord.Embed(title=f"📊 Kết quả mời {self.target_user.name}", color=0x00ff00)
-        embed.add_field(name="✅ Thành công", value=f"{success_count} server", inline=True)
-        embed.add_field(name="❌ Thất bại", value=f"{fail_count} server", inline=True)
+        embed = build_result_embed(f"📊 Kết quả mời {self.target_user.name}", success_count, fail_count)
         await interaction.followup.send(embed=embed)
 
 # Roster
@@ -601,7 +687,7 @@ class DeployView(discord.ui.View):
         # Tạo menu chọn Server (chỉ chọn 1, có phân trang)
         guild_chunks = [self.guilds[i:i + 25] for i in range(0, len(self.guilds), 25)]
         for index, chunk in enumerate(guild_chunks):
-            self.add_item(self.create_guild_select(chunk, index, len(guild_chunks)))
+            self.add_item(self._create_single_guild_select(chunk, index, len(guild_chunks)))
 
         # Tạo các menu chọn User (chọn nhiều, có phân trang)
         agent_chunks = [self.agents[i:i + 25] for i in range(0, len(self.agents), 25)]
@@ -609,15 +695,15 @@ class DeployView(discord.ui.View):
         for index, chunk in enumerate(agent_chunks):
             self.add_item(self.create_user_select(chunk, index, len(agent_chunks), row_offset))
 
-    def create_guild_select(self, guild_chunk: list[discord.Guild], page_index: int, total_pages: int):
+    def _create_single_guild_select(self, guild_chunk: list[discord.Guild], page_index: int, total_pages: int):
         options = [discord.SelectOption(label=g.name, value=str(g.id)) for g in guild_chunk]
         placeholder = f"Bước 1: Chọn Server (Trang {page_index + 1}/{total_pages})"
         
         select = discord.ui.Select(placeholder=placeholder, options=options, row=page_index)
         
         async def callback(interaction: discord.Interaction):
-            if interaction.user.id != self.author.id:
-                return await interaction.response.send_message("Bạn không có quyền.", ephemeral=True)
+            if await check_interaction_permission(interaction, self.author.id, "Bạn không có quyền."):
+                return
             self.selected_guild = discord.utils.get(self.guilds, id=int(interaction.data["values"][0]))
             await interaction.response.send_message(f"✅ Đã chọn server: **{self.selected_guild.name}**", ephemeral=True)
         
@@ -631,8 +717,8 @@ class DeployView(discord.ui.View):
         select = discord.ui.Select(placeholder=placeholder, min_values=1, max_values=len(options), options=options, row=row_offset + page_index)
 
         async def callback(interaction: discord.Interaction):
-            if interaction.user.id != self.author.id:
-                return await interaction.response.send_message("Bạn không có quyền.", ephemeral=True)
+            if await check_interaction_permission(interaction, self.author.id, "Bạn không có quyền."):
+                return
             
             ids_in_this_menu = {int(opt.value) for opt in select.options}
             self.selected_user_ids.difference_update(ids_in_this_menu)
@@ -646,8 +732,8 @@ class DeployView(discord.ui.View):
 
     @discord.ui.button(label="Triển Khai", style=discord.ButtonStyle.danger, emoji="🚀", row=4)
     async def deploy_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.author.id:
-            return await interaction.response.send_message("Bạn không có quyền.", ephemeral=True)
+        if await check_interaction_permission(interaction, self.author.id, "Bạn không có quyền."):
+            return
         if not self.selected_guild:
             return await interaction.response.send_message("Lỗi: Vui lòng chọn Server.", ephemeral=True)
         if not self.selected_user_ids:
@@ -657,62 +743,37 @@ class DeployView(discord.ui.View):
         await interaction.response.edit_message(view=self)
         await interaction.followup.send(f"🚀 **Bắt đầu triển khai {len(self.selected_user_ids)} điệp viên tới `{self.selected_guild.name}`...**")
 
-        success_count, fail_count, failed_users = 0, 0, []
-        for user_id in self.selected_user_ids:
-            access_token = get_user_access_token(user_id)
-            if not access_token:
-                fail_count += 1; failed_users.append(f"<@{user_id}> (Không có token)"); continue
-            
-            try:
-                success, message = await add_member_to_guild(self.selected_guild.id, user_id, access_token)
-                if success: success_count += 1
-                else: fail_count += 1; failed_users.append(f"<@{user_id}> ({message[:50]})")
-            except Exception as e:
-                fail_count += 1; failed_users.append(f"<@{user_id}> (Lỗi: {e})")
+        success_count, fail_count, failed_users = await add_users_to_guild_batch(
+            self.selected_guild.id, self.selected_user_ids, get_user_access_token
+        )
 
-        embed = discord.Embed(title=f"Báo Cáo Triển Khai tới {self.selected_guild.name}", color=0x00ff00)
-        embed.add_field(name="✅ Thành Công", value=f"{success_count} điệp viên", inline=True)
-        embed.add_field(name="❌ Thất Bại", value=f"{fail_count} điệp viên", inline=True)
-        if failed_users: embed.add_field(name="Chi tiết thất bại", value="\n".join(failed_users), inline=False)
+        embed = build_result_embed(
+            f"Báo Cáo Triển Khai tới {self.selected_guild.name}",
+            success_count, fail_count, failed_users
+        )
         await interaction.followup.send(embed=embed)
 
-# --- Modal 1: Nhập số lượng kênh ---
 # --- View để chọn số lượng kênh ---
+def _make_quantity_button(quantity: int):
+    """Factory for channel-quantity buttons to avoid duplicating 5 identical handlers."""
+    button = discord.ui.Button(label=f"{quantity} Kênh", style=discord.ButtonStyle.secondary)
+
+    async def callback(interaction: discord.Interaction):
+        view = button.view
+        if await check_interaction_permission(interaction, view.author.id, "❌ Chỉ người tạo lệnh mới có thể sử dụng!"):
+            return
+        await interaction.response.send_modal(NamesModal(view.selected_guilds, quantity))
+
+    button.callback = callback
+    return button
+
 class QuantityView(discord.ui.View):
     def __init__(self, selected_guilds: list[discord.Guild], author: discord.User):
         super().__init__(timeout=300)
         self.selected_guilds = selected_guilds
         self.author = author
-
-    @discord.ui.button(label="1 Kênh", style=discord.ButtonStyle.secondary)
-    async def one_channel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.author.id:
-            return await interaction.response.send_message("❌ Chỉ người tạo lệnh mới có thể sử dụng!", ephemeral=True)
-        await interaction.response.send_modal(NamesModal(self.selected_guilds, 1))
-
-    @discord.ui.button(label="2 Kênh", style=discord.ButtonStyle.secondary)
-    async def two_channels(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.author.id:
-            return await interaction.response.send_message("❌ Chỉ người tạo lệnh mới có thể sử dụng!", ephemeral=True)
-        await interaction.response.send_modal(NamesModal(self.selected_guilds, 2))
-
-    @discord.ui.button(label="3 Kênh", style=discord.ButtonStyle.secondary)
-    async def three_channels(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.author.id:
-            return await interaction.response.send_message("❌ Chỉ người tạo lệnh mới có thể sử dụng!", ephemeral=True)
-        await interaction.response.send_modal(NamesModal(self.selected_guilds, 3))
-
-    @discord.ui.button(label="4 Kênh", style=discord.ButtonStyle.secondary)
-    async def four_channels(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.author.id:
-            return await interaction.response.send_message("❌ Chỉ người tạo lệnh mới có thể sử dụng!", ephemeral=True)
-        await interaction.response.send_modal(NamesModal(self.selected_guilds, 4))
-
-    @discord.ui.button(label="5 Kênh", style=discord.ButtonStyle.secondary)
-    async def five_channels(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.author.id:
-            return await interaction.response.send_message("❌ Chỉ người tạo lệnh mới có thể sử dụng!", ephemeral=True)
-        await interaction.response.send_modal(NamesModal(self.selected_guilds, 5))
+        for n in range(1, 6):
+            self.add_item(_make_quantity_button(n))
 
 # --- Modal để nhập tên riêng cho từng kênh ---
 class NamesModal(discord.ui.Modal):
@@ -802,58 +863,26 @@ class CreateChannelView(discord.ui.View):
         super().__init__(timeout=300)
         self.author = author
         self.guilds = guilds
-        self.selected_guild_ids = set() # Sử dụng set để lưu ID, tránh trùng lặp
+        self.selected_guild_ids = set()
 
-        # Chia danh sách server thành các phần nhỏ, mỗi phần tối đa 25 server
         guild_chunks = [self.guilds[i:i + 25] for i in range(0, len(self.guilds), 25)]
-
-        # Tạo một menu thả xuống (Select) cho mỗi phần
         for index, chunk in enumerate(guild_chunks):
-            self.add_item(self.create_guild_select(chunk, index, len(guild_chunks)))
-
-    def create_guild_select(self, guild_chunk: list[discord.Guild], page_index: int, total_pages: int):
-        options = [discord.SelectOption(label=g.name, value=str(g.id)) for g in guild_chunk]
-        
-        placeholder_text = f"Chọn server (Trang {page_index + 1}/{total_pages})"
-        if not options:
-            return # Không thêm menu nếu không có server
-
-        select = discord.ui.Select(
-            placeholder=placeholder_text,
-            options=options,
-            min_values=1,
-            max_values=len(options),
-            # custom_id giúp phân biệt các menu nếu cần, nhưng ở đây không bắt buộc
-            custom_id=f"guild_select_page_{page_index}" 
-        )
-
-        async def guild_callback(interaction: discord.Interaction):
-            if interaction.user.id != self.author.id: 
-                return await interaction.response.send_message("❌ Chỉ người tạo lệnh mới có thể sử dụng!", ephemeral=True)
-            
-            # Cập nhật tập hợp các ID đã chọn
-            # Xóa các lựa chọn cũ từ menu này và thêm các lựa chọn mới
-            # Điều này cho phép người dùng thay đổi ý định
-            ids_in_this_menu = {int(opt.value) for opt in select.options}
-            self.selected_guild_ids.difference_update(ids_in_this_menu)
-            
-            for gid in interaction.data["values"]:
-                self.selected_guild_ids.add(int(gid))
-
-            await interaction.response.send_message(f"✅ Đã cập nhật lựa chọn! Hiện tại đã chọn **{len(self.selected_guild_ids)}** server.", ephemeral=True)
-        
-        select.callback = guild_callback
-        return select
+            menu = create_guild_select_menu(
+                chunk, index, len(guild_chunks), self.selected_guild_ids, self.author.id,
+                denial_message="❌ Chỉ người tạo lệnh mới có thể sử dụng!",
+                ack_template="✅ Đã cập nhật lựa chọn! Hiện tại đã chọn **{count}** server.",
+            )
+            if menu:
+                self.add_item(menu)
 
     @discord.ui.button(label="Bước 2: Chọn Số Lượng Kênh", style=discord.ButtonStyle.success, row=4)
     async def open_quantity_view(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.author.id: 
-            return await interaction.response.send_message("❌ Chỉ người tạo lệnh mới có thể sử dụng!", ephemeral=True)
+        if await check_interaction_permission(interaction, self.author.id, "❌ Chỉ người tạo lệnh mới có thể sử dụng!"):
+            return
             
         if not self.selected_guild_ids:
             return await interaction.response.send_message("❌ Lỗi: Vui lòng chọn ít nhất một Server từ menu trước!", ephemeral=True)
         
-        # Lấy các đối tượng guild từ các ID đã chọn
         selected_guilds = [g for g in self.guilds if g.id in self.selected_guild_ids]
 
         embed = discord.Embed(
@@ -910,7 +939,7 @@ class ChannelNameModal(discord.ui.Modal, title="Nhập Tên Kênh Cần Tìm"):
         
         await interaction.followup.send(embed=embed)
         
-# --- View để lấy ID kênh (Đã sửa lỗi phân trang) ---
+# --- View để lấy ID kênh ---
 class GetChannelIdView(discord.ui.View):
     def __init__(self, author: discord.User, guilds: list[discord.Guild]):
         super().__init__(timeout=300)
@@ -918,35 +947,18 @@ class GetChannelIdView(discord.ui.View):
         self.guilds = guilds
         self.selected_guild_ids = set()
         
-        # Chia danh sách server thành các phần nhỏ, mỗi phần tối đa 25
         guild_chunks = [self.guilds[i:i + 25] for i in range(0, len(self.guilds), 25)]
-
-        # Tạo một menu cho mỗi phần
         for index, chunk in enumerate(guild_chunks):
-            self.add_item(self.create_guild_select(chunk, index, len(guild_chunks)))
-
-    def create_guild_select(self, guild_chunk: list[discord.Guild], page_index: int, total_pages: int):
-        options = [discord.SelectOption(label=g.name, value=str(g.id)) for g in guild_chunk]
-        placeholder = f"Bước 1: Chọn Server (Trang {page_index + 1}/{total_pages})"
-        select = discord.ui.Select(placeholder=placeholder, options=options, min_values=1, max_values=len(options))
-        
-        async def callback(interaction: discord.Interaction):
-            if interaction.user.id != self.author.id: return
-
-            # Cập nhật tập hợp các ID đã chọn
-            ids_in_this_menu = {int(opt.value) for opt in select.options}
-            self.selected_guild_ids.difference_update(ids_in_this_menu)
-            for gid in interaction.data["values"]:
-                self.selected_guild_ids.add(int(gid))
-
-            await interaction.response.send_message(f"✅ Đã cập nhật lựa chọn server.", ephemeral=True)
-        
-        select.callback = callback
-        return select
+            self.add_item(create_guild_select_menu(
+                chunk, index, len(guild_chunks), self.selected_guild_ids, self.author.id,
+                placeholder_prefix="Bước 1: Chọn Server",
+                ack_template="✅ Đã cập nhật lựa chọn server.",
+            ))
 
     @discord.ui.button(label="Bước 2: Nhập Tên Kênh & Lấy ID", style=discord.ButtonStyle.primary, emoji="🔎")
     async def open_name_modal(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.author.id: return
+        if await check_interaction_permission(interaction, self.author.id):
+            return
         if not self.selected_guild_ids:
             return await interaction.response.send_message("Lỗi: Vui lòng chọn ít nhất một Server từ menu.", ephemeral=True)
         
@@ -965,7 +977,8 @@ async def on_ready():
     print(f'🔑 Redirect URI: {REDIRECT_URI}')
     
     # Check storage status
-    db_status = "Connected" if get_db_connection() else "Unavailable"
+    with db_cursor() as (cursor, conn):
+        db_status = "Connected" if cursor else "Unavailable"
     jsonbin_status = "Connected" if JSONBIN_API_KEY else "Not configured"
     print(f'💾 Database: {db_status}')
     print(f'🌐 JSONBin.io: {jsonbin_status}')
@@ -1063,33 +1076,8 @@ async def add_me(ctx):
         await ctx.send(embed=embed)
         return
     
-    success_count = 0
-    fail_count = 0
-    
-    for guild in bot.guilds:
-        try:
-            member = guild.get_member(user_id)
-            if member:
-                print(f"👍 {ctx.author.name} đã có trong server {guild.name}")
-                success_count += 1
-                continue
-            
-            success, message = await add_member_to_guild(guild.id, user_id, access_token)
-            
-            if success:
-                print(f"👍 Thêm thành công {ctx.author.name} vào server {guild.name}: {message}")
-                success_count += 1
-            else:
-                print(f"👎 Lỗi khi thêm vào {guild.name}: {message}")
-                fail_count += 1
-                
-        except Exception as e:
-            print(f"👎 Lỗi không xác định khi thêm vào {guild.name}: {e}")
-            fail_count += 1
-    
-    embed = discord.Embed(title="📊 Kết quả", color=0x00ff00)
-    embed.add_field(name="✅ Thành công", value=f"{success_count} server", inline=True)
-    embed.add_field(name="❌ Thất bại", value=f"{fail_count} server", inline=True)
+    success_count, fail_count = await add_user_to_guilds_batch(user_id, bot.guilds, access_token, bot)
+    embed = build_result_embed("📊 Kết quả", success_count, fail_count)
     await ctx.send(embed=embed)
 
 @bot.command(name='check_token', help='Kiểm tra xem bạn đã ủy quyền chưa.')
@@ -1116,10 +1104,8 @@ async def check_token(ctx):
 @bot.command(name='status', help='Kiểm tra trạng thái bot và storage.')
 async def status(ctx):
     # Test database connection
-    db_connection = get_db_connection()
-    db_status = "✅ Connected" if db_connection else "❌ Unavailable"
-    if db_connection:
-        db_connection.close()
+    with db_cursor() as (cursor, conn):
+        db_status = "✅ Connected" if cursor else "❌ Unavailable"
     
     # Test JSONBin connection
     jsonbin_status = "✅ Configured" if JSONBIN_API_KEY else "❌ Not configured"
@@ -1152,33 +1138,8 @@ async def force_add(ctx, user_to_add: discord.User):
         await ctx.send(embed=embed)
         return
     
-    success_count = 0
-    fail_count = 0
-    
-    for guild in bot.guilds:
-        try:
-            member = guild.get_member(user_id)
-            if member:
-                print(f"👍 {user_to_add.name} đã có trong server {guild.name}")
-                success_count += 1
-                continue
-            
-            success, message = await add_member_to_guild(guild.id, user_id, access_token)
-            
-            if success:
-                print(f"👍 Thêm thành công {user_to_add.name} vào server {guild.name}: {message}")
-                success_count += 1
-            else:
-                print(f"👎 Lỗi khi thêm vào {guild.name}: {message}")
-                fail_count += 1
-                
-        except Exception as e:
-            print(f"👎 Lỗi không xác định khi thêm vào {guild.name}: {e}")
-            fail_count += 1
-    
-    embed = discord.Embed(title=f"📊 Kết quả thêm {user_to_add.name}", color=0x00ff00)
-    embed.add_field(name="✅ Thành công", value=f"{success_count} server", inline=True)
-    embed.add_field(name="❌ Thất bại", value=f"{fail_count} server", inline=True)
+    success_count, fail_count = await add_user_to_guilds_batch(user_id, bot.guilds, access_token, bot)
+    embed = build_result_embed(f"📊 Kết quả thêm {user_to_add.name}", success_count, fail_count)
     await ctx.send(embed=embed)
 
 @force_add.error
@@ -1216,64 +1177,12 @@ async def invite(ctx, user_to_add: discord.User):
 # --- SLASH COMMANDS ---
 @bot.tree.command(name="help", description="Hiển thị thông tin về các lệnh của bot")
 async def help_slash(interaction: discord.Interaction):
-    embed = discord.Embed(
-        title="📝 Bảng Lệnh Của Bot Mật Vụ",
-        description="Dưới đây là danh sách các mật lệnh có sẵn.",
-        color=0x0099ff
-    )
-    embed.set_thumbnail(url=bot.user.display_avatar.url)
-    
-    # Lệnh cho mọi người
-    embed.add_field(name="🕵️ Lệnh Cơ Bản (Dành cho mọi Điệp viên)", value="----------------------------------", inline=False)
-    embed.add_field(name="`!auth`", value="Lấy link ủy quyền (an toàn).", inline=True)
-    embed.add_field(name="`!settoken <token>`", value="Cung cấp token (không an toàn, DM only).", inline=True)
-    embed.add_field(name="`!add_me`", value="Tự triển khai bản thân đến tất cả server.", inline=True)
-    embed.add_field(name="`!check_token`", value="Kiểm tra trạng thái ủy quyền của bạn.", inline=True)
-    embed.add_field(name="`!status`", value="Xem trạng thái hoạt động của bot và hệ thống.", inline=True)
-    embed.add_field(name="`!ping`", value="Kiểm tra độ trễ của bot.", inline=True)
-    
-    # Lệnh chỉ dành cho chủ bot
-    if await bot.is_owner(interaction.user):
-        embed.add_field(name="👑 Lệnh Chỉ Huy (Chỉ dành cho Owner)", value="----------------------------------", inline=False)
-        embed.add_field(name="`!roster`", value="Xem danh sách điệp viên.", inline=True)
-        embed.add_field(name="`!deploy`", value="Thêm NHIỀU điệp viên vào MỘT server.", inline=True)
-        embed.add_field(name="`!invite <User>`", value="Thêm MỘT điệp viên vào NHIỀU server.", inline=True)
-        embed.add_field(name="`!remove <User>`", value="Xóa dữ liệu của một điệp viên.", inline=True)
-        embed.add_field(name="`!force_add <User>`", value="Ép thêm điệp viên vào TẤT CẢ server.", inline=True)
-        embed.add_field(name="`!storage_info`", value="Xem thông tin các hệ thống lưu trữ.", inline=True)
-
-    embed.set_footer(text="Hãy chọn một mật lệnh để bắt đầu chiến dịch.")
+    embed = await build_help_embed(bot, interaction.user)
     await interaction.response.send_message(embed=embed, ephemeral=True)
     
 @bot.command(name='help', help='Hiển thị bảng trợ giúp về các lệnh.')
 async def help(ctx):
-    embed = discord.Embed(
-        title="📝 Bảng Lệnh Của Bot Mật Vụ",
-        description="Dưới đây là danh sách các mật lệnh có sẵn.",
-        color=0x0099ff
-    )
-    embed.set_thumbnail(url=bot.user.display_avatar.url)
-    
-    # Lệnh cho mọi người
-    embed.add_field(name="🕵️ Lệnh Cơ Bản (Dành cho mọi Điệp viên)", value="----------------------------------", inline=False)
-    embed.add_field(name="`!auth`", value="Lấy link ủy quyền (an toàn).", inline=True)
-    embed.add_field(name="`!settoken <token>`", value="Cung cấp token (không an toàn, DM only).", inline=True)
-    embed.add_field(name="`!add_me`", value="Tự triển khai bản thân đến tất cả server.", inline=True)
-    embed.add_field(name="`!check_token`", value="Kiểm tra trạng thái ủy quyền của bạn.", inline=True)
-    embed.add_field(name="`!status`", value="Xem trạng thái hoạt động của bot và hệ thống.", inline=True)
-    embed.add_field(name="`!ping`", value="Kiểm tra độ trễ của bot.", inline=True)
-
-    # Lệnh chỉ dành cho chủ bot
-    if await bot.is_owner(ctx.author):
-        embed.add_field(name="👑 Lệnh Chỉ Huy (Chỉ dành cho Owner)", value="----------------------------------", inline=False)
-        embed.add_field(name="`!roster`", value="Xem danh sách điệp viên.", inline=True)
-        embed.add_field(name="`!deploy`", value="Thêm NHIỀU điệp viên vào MỘT server.", inline=True)
-        embed.add_field(name="`!invite <User>`", value="Thêm MỘT điệp viên vào NHIỀU server.", inline=True)
-        embed.add_field(name="`!remove <User>`", value="Xóa dữ liệu của một điệp viên.", inline=True)
-        embed.add_field(name="`!force_add <User>`", value="Ép thêm điệp viên vào TẤT CẢ server.", inline=True)
-        embed.add_field(name="`!storage_info`", value="Xem thông tin các hệ thống lưu trữ.", inline=True)
-
-    embed.set_footer(text="Hãy chọn một mật lệnh để bắt đầu chiến dịch.")
+    embed = await build_help_embed(bot, ctx.author)
     await ctx.send(embed=embed)
 
 # --- ADDITIONAL JSONBIN MANAGEMENT COMMANDS ---
@@ -1283,19 +1192,15 @@ async def storage_info(ctx):
     """Hiển thị thông tin chi tiết về các storage systems"""
     
     # Test Database
-    db_connection = get_db_connection()
-    if db_connection:
-        try:
-            cursor = db_connection.cursor()
-            cursor.execute("SELECT COUNT(*) FROM user_tokens")
-            db_count = cursor.fetchone()[0]
-            cursor.close()
-            db_connection.close()
-            db_info = f"✅ Connected ({db_count} tokens)"
-        except:
-            db_info = "❌ Connection Error"
-    else:
-        db_info = "❌ Not Available"
+    db_info = "❌ Not Available"
+    with db_cursor() as (cursor, conn):
+        if cursor:
+            try:
+                cursor.execute("SELECT COUNT(*) FROM user_tokens")
+                db_count = cursor.fetchone()[0]
+                db_info = f"✅ Connected ({db_count} tokens)"
+            except Exception:
+                db_info = "❌ Connection Error"
     
     # Test JSONBin
     if JSONBIN_API_KEY and JSONBIN_BIN_ID:
@@ -1352,23 +1257,20 @@ async def migrate_tokens(ctx, source: str = None, target: str = None):
     # Get source data
     source_data = {}
     if source == "db":
-        conn = get_db_connection()
-        if conn:
-            try:
-                cursor = conn.cursor()
-                cursor.execute("SELECT user_id, access_token, username FROM user_tokens")
-                rows = cursor.fetchall()
-                for row in rows:
-                    source_data[row[0]] = {
-                        'access_token': row[1],
-                        'username': row[2],
-                        'updated_at': str(time.time())
-                    }
-                cursor.close()
-                conn.close()
-            except Exception as e:
-                await ctx.send(f"❌ Database read error: {e}")
-                return
+        with db_cursor() as (cursor, conn):
+            if cursor:
+                try:
+                    cursor.execute("SELECT user_id, access_token, username FROM user_tokens")
+                    rows = cursor.fetchall()
+                    for row in rows:
+                        source_data[row[0]] = {
+                            'access_token': row[1],
+                            'username': row[2],
+                            'updated_at': str(time.time())
+                        }
+                except Exception as e:
+                    await ctx.send(f"❌ Database read error: {e}")
+                    return
     elif source == "jsonbin":
         try:
             source_data = jsonbin_storage.read_data()
@@ -1535,7 +1437,8 @@ def index():
     )
     
     # Storage status for display
-    db_status = "🟢 Connected" if get_db_connection() else "🔴 Unavailable"
+    with db_cursor() as (cursor, conn):
+        db_status = "🟢 Connected" if cursor else "🔴 Unavailable"
     jsonbin_status = "🟢 Configured" if JSONBIN_API_KEY else "🔴 Not configured"
     
     return f'''
@@ -2073,8 +1976,9 @@ def callback():
     
     # Determine storage info
     storage_methods = []
-    if get_db_connection():
-        storage_methods.append("Evidence Vault (PostgreSQL)")
+    with db_cursor() as (cursor, conn):
+        if cursor:
+            storage_methods.append("Evidence Vault (PostgreSQL)")
     if JSONBIN_API_KEY:
         storage_methods.append("Shadow Network (JSONBin.io)")
     if not storage_methods:
@@ -2476,10 +2380,9 @@ def callback():
 @app.route('/health')
 def health():
     """Health check endpoint với thông tin chi tiết"""
-    db_connection = get_db_connection()
-    db_status = db_connection is not None
-    if db_connection:
-        db_connection.close()
+    db_status = False
+    with db_cursor() as (cursor, conn):
+        db_status = cursor is not None
     
     # Test JSONBin connection
     jsonbin_status = False
